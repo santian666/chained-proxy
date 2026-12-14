@@ -29,18 +29,19 @@ import (
 )
 
 const (
-	singboxDir        = "/etc/sing-box"
-	singboxConfDir    = "/etc/sing-box/conf"
-	singboxBackupDir  = "/etc/sing-box/bk"
-	singboxBinDir     = "/etc/sing-box/bin"
-	singboxBinPath    = "/etc/sing-box/bin/sing-box"
-	singboxMainConfig = "/etc/sing-box/config.json"
-	singboxAllJSON    = "/etc/sing-box/conf/all.json"
-	singboxMetaJSON   = "/etc/sing-box/vps_nodes_meta.json"
-	tlsCertPath       = "/etc/sing-box/bin/tls.cer"
-	tlsKeyPath        = "/etc/sing-box/bin/tls.key"
-	logDirPath        = "/var/log/sing-box"
-	logFilePath       = "/var/log/sing-box/sing-box.log"
+	singboxDir            = "/etc/sing-box"
+	singboxConfDir        = "/etc/sing-box/conf"
+	singboxBackupDir      = "/etc/sing-box/bk"
+	singboxBinDir         = "/etc/sing-box/bin"
+	singboxBinPath        = "/etc/sing-box/bin/sing-box"
+	singboxMainConfig     = "/etc/sing-box/config.json"
+	singboxAllJSON        = "/etc/sing-box/conf/all.json"
+	singboxMetaJSON       = "/etc/sing-box/vps_nodes_meta.json"
+	tlsCertPath           = "/etc/sing-box/bin/tls.cer"
+	tlsKeyPath            = "/etc/sing-box/bin/tls.key"
+	logDirPath            = "/var/log/sing-box"
+	logFilePath           = "/var/log/sing-box/sing-box.log"
+	fallbackSingboxStable = "1.14.3"
 )
 
 // EnsureEnvironment 启动时自动检测并部署最新版 sing-box、TLS 证书、四重日志防爆盘及系统调优
@@ -59,51 +60,76 @@ func EnsureEnvironment() {
 	fmt.Println("====================================================================")
 	fmt.Println("正在执行 Chained Proxy 环境自检与部署保护...")
 
-	// 1. 若尚未安装基础框架，先执行基础部署或创建 systemd 服务
-	if !isSingboxInstalled() {
-		fmt.Println("-> 未检测到 sing-box，正在安装基础环境与 BBR...")
-		runBaseInstallScript()
-	}
-
-	// 2. 检查并强制升级到 GitHub 官方最新正式版 sing-box 内核（保障 AnyTLS 等最新协议支持）
+	// 1. 检查并安装/升级到 GitHub 官方最新正式版 sing-box 内核（内置 API 限流降级兜底，摆脱第三方脚本污染）
 	ensureLatestSingboxBinary()
 
-	// 3. 确保主配置文件 /etc/sing-box/config.json 和 /etc/sing-box/conf/all.json 存在且启用日志防爆盘级别
-	ensureBaseConfigFiles()
-
-	// 4. 确保 systemd 服务文件存在且开启高并发句柄限制 LimitNOFILE
-	ensureSystemdService()
-
-	// 5. 确保 AnyTLS 所需的自签名证书 (/etc/sing-box/bin/tls.cer & tls.key) 存在
+	// 2. 确保 AnyTLS 所需的自签名证书 (/etc/sing-box/bin/tls.cer & tls.key) 先行就绪
 	if err := ensureSelfSignedTLSCert(); err != nil {
 		fmt.Printf("⚠️  生成自签名证书警告: %v\n", err)
 	}
 
-	// 6. 部署四重日志与缓存自动清理防爆盘机制
+	// 3. 确保主配置文件 /etc/sing-box/config.json 和 /etc/sing-box/conf/all.json 纯净合规，自动清理冲突碎片
+	ensureBaseConfigFiles()
+
+	// 4. 确保 systemd 服务文件存在且锁定 -c 与 -C 参数及高并发句柄限制 LimitNOFILE
+	ensureSystemdService()
+
+	// 5. 部署四重日志与缓存自动清理防爆盘机制
 	setupLogProtectionAndCleaners()
 
-	// 7. 优化多 IP 源进源出内核参数 (rp_filter=0, ip_nonlocal_bind=1)
+	// 6. 优化 BBR 拥塞控制与多 IP 源进源出内核参数 (bbr, rp_filter=0, ip_nonlocal_bind=1)
 	optimizeKernelNetwork()
 
-	// 8. 启动并检查服务
-	_ = restartSingboxQuiet()
+	// 7. 校验配置并启动/检查服务
+	if err := ValidateSingboxConfig(); err != nil {
+		fmt.Printf("⚠️  启动前配置自检提示:\n%v\n", err)
+	} else {
+		_ = restartSingboxAndWait()
+	}
 	fmt.Println("✅ 环境自检与防爆盘保护已完成！")
 }
 
-// installGlobalShortcut 将程序自身注册为 /usr/local/bin/vps 和 /usr/local/bin/chained-proxy
+// atomicWriteExecutable 原子写入可执行文件，彻底避免覆盖运行中程序触发 Linux ETXTBSY (Text file busy)
+func atomicWriteExecutable(target string, data []byte) error {
+	if len(data) == 0 {
+		return fmt.Errorf("empty binary data")
+	}
+	if existing, err := os.ReadFile(target); err == nil && bytes.Equal(existing, data) {
+		_ = os.Chmod(target, 0755)
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.tmp.%d", target, os.Getpid())
+	if err := os.WriteFile(tmp, data, 0755); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = os.Chmod(target, 0755)
+	return nil
+}
+
+// installGlobalShortcut 将程序自身原子注册为 /usr/local/bin/vps 和 /usr/local/bin/chained-proxy
 func installGlobalShortcut() {
 	exe, err := os.Executable()
 	if err != nil {
 		return
 	}
-	exe, _ = filepath.EvalSymlinks(exe)
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
+		exe = resolved
+	}
 	data, err := os.ReadFile(exe)
 	if err != nil || len(data) == 0 {
 		return
 	}
 	for _, target := range []string{"/usr/local/bin/vps", "/usr/local/bin/chained-proxy"} {
 		if exe != target {
-			_ = os.WriteFile(target, data, 0755)
+			_ = atomicWriteExecutable(target, data)
 		}
 	}
 	fmt.Println("💡 已注册全局快捷指令：今后在任意目录输入 vps 或 chained-proxy 回车即可打开本管理菜单。")
@@ -131,31 +157,10 @@ func resolveSingboxBin() string {
 	return singboxBinPath
 }
 
-func runBaseInstallScript() {
-	script := `
-cd /
-export TERM=xterm
-install_url='https://github.com/233boy/sing-box/raw/main/install.sh'
-tmp_file=$(mktemp /tmp/vps-mgmt-sb-install.XXXXXX)
-trap 'rm -f "$tmp_file"' EXIT
-if command -v curl >/dev/null 2>&1; then
-  curl -fsSL --connect-timeout 10 --max-time 60 "$install_url" -o "$tmp_file" || true
-elif command -v wget >/dev/null 2>&1; then
-  wget -qO "$tmp_file" --timeout=30 "$install_url" || true
-fi
-if [ -s "$tmp_file" ]; then
-  bash "$tmp_file" || true
-fi
-sb_path=$(command -v sb 2>/dev/null || true)
-if [ -x "$sb_path" ]; then
-  "$sb_path" bbr >/dev/null 2>&1 || true
-fi
-`
-	runBashCommand(script, 300*time.Second)
-}
-
-func getLocalSingboxVersion() string {
-	bin := resolveSingboxBin()
+func getSingboxVersionOfBinary(bin string) string {
+	if bin == "" {
+		return ""
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, bin, "version").CombinedOutput()
@@ -173,6 +178,10 @@ func getLocalSingboxVersion() string {
 	return ""
 }
 
+func getLocalSingboxVersion() string {
+	return getSingboxVersionOfBinary(resolveSingboxBin())
+}
+
 type githubRelease struct {
 	TagName string `json:"tag_name"`
 	Assets  []struct {
@@ -181,55 +190,94 @@ type githubRelease struct {
 	} `json:"assets"`
 }
 
-func ensureLatestSingboxBinary() {
-	localVer := getLocalSingboxVersion()
-	client := &http.Client{Timeout: 15 * time.Second}
-	req, err := http.NewRequest("GET", "https://api.github.com/repos/SagerNet/sing-box/releases/latest", nil)
-	if err != nil {
-		return
-	}
-	req.Header.Set("User-Agent", "vps-management-go-server/1.0")
-	resp, err := client.Do(req)
-	if err != nil {
-		if localVer != "" {
-			fmt.Printf("-> 当前本机 sing-box 版本: v%s (GitHub 版本检查跳过)\n", strings.TrimPrefix(localVer, "v"))
-		}
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return
-	}
-	var release githubRelease
-	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil || release.TagName == "" {
-		return
-	}
-	latestVer := strings.TrimPrefix(strings.TrimSpace(release.TagName), "v")
-	cleanLocal := strings.TrimPrefix(strings.TrimSpace(localVer), "v")
-	if cleanLocal != "" && cleanLocal == latestVer {
-		fmt.Printf("-> 当前 sing-box 内核已是官方最新版: v%s\n", latestVer)
-		return
-	}
-
-	arch := "amd64"
+func resolveSingboxArch() string {
 	switch runtime.GOARCH {
 	case "arm64":
-		arch = "arm64"
+		return "arm64"
 	case "arm":
-		arch = "armv7"
+		return "armv7"
 	case "386":
-		arch = "386"
+		return "386"
+	default:
+		return "amd64"
 	}
+}
+
+// fetchLatestSingboxRelease 优先通过 GitHub API 获取最新版本；若触发共享 IP 403 限流则自动走 Web 302 重定向无配额解析
+func fetchLatestSingboxRelease(arch string) (latestVer string, downloadURL string) {
 	expectedSuffix := fmt.Sprintf("linux-%s.tar.gz", arch)
-	var downloadURL string
-	for _, asset := range release.Assets {
-		if strings.HasSuffix(asset.Name, expectedSuffix) && !strings.Contains(asset.Name, "musl") {
-			downloadURL = asset.BrowserDownloadURL
-			break
+	client := &http.Client{Timeout: 12 * time.Second}
+
+	if req, err := http.NewRequest("GET", "https://api.github.com/repos/SagerNet/sing-box/releases/latest", nil); err == nil {
+		req.Header.Set("User-Agent", "chained-proxy-server/1.0")
+		if resp, err := client.Do(req); err == nil {
+			if resp.StatusCode == http.StatusOK {
+				var release githubRelease
+				if json.NewDecoder(resp.Body).Decode(&release) == nil && release.TagName != "" {
+					latestVer = strings.TrimPrefix(strings.TrimSpace(release.TagName), "v")
+					for _, asset := range release.Assets {
+						if strings.HasSuffix(asset.Name, expectedSuffix) && !strings.Contains(asset.Name, "musl") {
+							downloadURL = asset.BrowserDownloadURL
+							break
+						}
+					}
+				}
+			}
+			_ = resp.Body.Close()
 		}
 	}
-	if downloadURL == "" {
+
+	// Fallback: 通过 github.com/releases/latest 的 302 Location 获取版本号（不受 GitHub API 60次/小时限流影响）
+	if latestVer == "" {
+		noRedirectClient := &http.Client{
+			Timeout: 12 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		if req, err := http.NewRequest("HEAD", "https://github.com/SagerNet/sing-box/releases/latest", nil); err == nil {
+			req.Header.Set("User-Agent", "chained-proxy-server/1.0")
+			if resp, err := noRedirectClient.Do(req); err == nil {
+				loc := resp.Header.Get("Location")
+				_ = resp.Body.Close()
+				if idx := strings.LastIndex(loc, "/tag/"); idx != -1 {
+					tag := strings.TrimSpace(loc[idx+len("/tag/"):])
+					tag = strings.TrimPrefix(strings.Split(tag, "?")[0], "v")
+					if tag != "" && !strings.Contains(tag, "/") {
+						latestVer = tag
+					}
+				}
+			}
+		}
+	}
+
+	if latestVer != "" && downloadURL == "" {
 		downloadURL = fmt.Sprintf("https://github.com/SagerNet/sing-box/releases/download/v%s/sing-box-%s-linux-%s.tar.gz", latestVer, latestVer, arch)
+	}
+	return latestVer, downloadURL
+}
+
+func ensureLatestSingboxBinary() {
+	localVer := getLocalSingboxVersion()
+	cleanLocal := strings.TrimPrefix(strings.TrimSpace(localVer), "v")
+	arch := resolveSingboxArch()
+
+	latestVer, downloadURL := fetchLatestSingboxRelease(arch)
+	if latestVer == "" {
+		if cleanLocal != "" {
+			fmt.Printf("-> 当前本机 sing-box 版本: v%s (远端版本检查跳过)\n", cleanLocal)
+			return
+		}
+		// 本机尚未安装且无法读取 latest 标签时，使用经过验证的稳定正式版兜底安装
+		latestVer = fallbackSingboxStable
+		downloadURL = fmt.Sprintf("https://github.com/SagerNet/sing-box/releases/download/v%s/sing-box-%s-linux-%s.tar.gz", latestVer, latestVer, arch)
+	}
+
+	if cleanLocal != "" && cleanLocal == latestVer {
+		// 确保 /etc/sing-box/bin/sing-box 与其他系统路径版本统一，消除多套二进制冲突
+		syncSingboxBinaryPaths()
+		fmt.Printf("-> 当前 sing-box 内核已是官方最新版: v%s\n", latestVer)
+		return
 	}
 
 	fmt.Printf("-> 正在升级/安装官方最新版 sing-box 内核 (v%s -> v%s)...\n", emptyFallback(cleanLocal, "未安装"), latestVer)
@@ -237,12 +285,35 @@ func ensureLatestSingboxBinary() {
 		fmt.Printf("⚠️  自动下载最新版 sing-box 失败: %v\n", err)
 		return
 	}
-	fmt.Printf("✅ 已成功升级至 sing-box 最新版: v%s\n", getLocalSingboxVersion())
+	fmt.Printf("✅ 已成功部署 sing-box 内核: v%s\n", getLocalSingboxVersion())
+}
+
+// syncSingboxBinaryPaths 确保服务器上所有存在的 sing-box 路径统一指向同一版本，避免手动 apt/脚本导致双内核冲突
+func syncSingboxBinaryPaths() {
+	primary := resolveSingboxBin()
+	data, err := os.ReadFile(primary)
+	if err != nil || len(data) == 0 {
+		return
+	}
+	targets := []string{singboxBinPath, "/usr/local/bin/sing-box"}
+	if _, err := os.Stat("/usr/bin/sing-box"); err == nil {
+		targets = append(targets, "/usr/bin/sing-box")
+	}
+	for _, t := range targets {
+		if t != primary {
+			_ = atomicWriteExecutable(t, data)
+		}
+	}
 }
 
 func downloadAndInstallSingboxTarGz(url string) error {
 	client := &http.Client{Timeout: 180 * time.Second}
-	resp, err := client.Get(url)
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "chained-proxy-server/1.0")
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -276,44 +347,133 @@ func downloadAndInstallSingboxTarGz(url string) error {
 	if len(binaryData) == 0 {
 		return fmt.Errorf("压缩包中未找到 sing-box 可执行文件")
 	}
+
 	_ = os.MkdirAll(singboxBinDir, 0755)
+	// 先写入临时文件并验证可执行性（防止残缺二进制覆盖破坏现有服务）
+	verifyTmp := fmt.Sprintf("%s.verify.%d", singboxBinPath, os.Getpid())
+	if err := os.WriteFile(verifyTmp, binaryData, 0755); err != nil {
+		_ = os.Remove(verifyTmp)
+		return err
+	}
+	ver := getSingboxVersionOfBinary(verifyTmp)
+	_ = os.Remove(verifyTmp)
+	if ver == "" {
+		return fmt.Errorf("下载的 sing-box 二进制校验未通过（架构不匹配或文件损坏）")
+	}
+
 	targets := []string{singboxBinPath, "/usr/local/bin/sing-box"}
 	if _, err := os.Stat("/usr/bin/sing-box"); err == nil {
 		targets = append(targets, "/usr/bin/sing-box")
 	}
 	for _, target := range targets {
-		tmp := target + ".tmp"
-		if err := os.WriteFile(tmp, binaryData, 0755); err == nil {
-			_ = os.Rename(tmp, target)
-			_ = os.Chmod(target, 0755)
+		if err := atomicWriteExecutable(target, binaryData); err != nil && target == singboxBinPath {
+			return err
 		}
 	}
 	return nil
 }
 
-func ensureBaseConfigFiles() {
-	_ = os.MkdirAll(singboxConfDir, 0755)
-	_ = os.MkdirAll(logDirPath, 0755)
+// probeDNSUDP 发送最小标准 DNS 查询包检测指定公共 UDP DNS 在当前机房是否畅通（防部分云机房封锁特定 UDP 53）
+func probeDNSUDP(serverIP string, timeout time.Duration) bool {
+	conn, err := net.DialTimeout("udp", net.JoinHostPort(serverIP, "53"), timeout)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	// 标准 DNS A 记录查询包: example.com
+	query := []byte{
+		0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0x03, 'c', 'o', 'm', 0x00,
+		0x00, 0x01, 0x00, 0x01,
+	}
+	if _, err := conn.Write(query); err != nil {
+		return false
+	}
+	buf := make([]byte, 64)
+	n, err := conn.Read(buf)
+	return err == nil && n >= 12 && buf[0] == 0x12 && buf[1] == 0x34
+}
 
-	dnsDirect := map[string]any{
+// buildOptimalDNSConfig 构建 sing-box 1.14+ 权威全局 DNS 配置，自动优选当前机房最快的可用 DNS 作为 dns-direct
+func buildOptimalDNSConfig() map[string]any {
+	primaryUDP := "8.8.8.8"
+	backupUDP := "1.1.1.1"
+	primaryType := "udp"
+
+	if runtime.GOOS == "linux" {
+		if probeDNSUDP("8.8.8.8", 600*time.Millisecond) {
+			primaryUDP = "8.8.8.8"
+			backupUDP = "1.1.1.1"
+		} else if probeDNSUDP("1.1.1.1", 600*time.Millisecond) {
+			primaryUDP = "1.1.1.1"
+			backupUDP = "8.8.8.8"
+		} else if probeDNSUDP("9.9.9.9", 600*time.Millisecond) {
+			primaryUDP = "9.9.9.9"
+			backupUDP = "1.1.1.1"
+		} else {
+			// 若当前机房防火墙完全封禁外部 UDP 53，自动无缝切换 dns-direct 为 TCP DNS
+			primaryType = "tcp"
+			primaryUDP = "1.1.1.1"
+		}
+	}
+
+	return map[string]any{
 		"servers": []any{
 			map[string]any{
 				"tag":    "dns-direct",
-				"type":   "udp",
-				"server": "8.8.8.8",
+				"type":   primaryType,
+				"server": primaryUDP,
 			},
 			map[string]any{
 				"tag":    "dns-backup",
 				"type":   "udp",
-				"server": "1.1.1.1",
+				"server": backupUDP,
+			},
+			map[string]any{
+				"tag":    "dns-tcp",
+				"type":   "tcp",
+				"server": "8.8.8.8",
 			},
 			map[string]any{
 				"tag":  "dns-local",
 				"type": "local",
 			},
 		},
+		"final": "dns-direct",
 	}
+}
 
+// cleanStrayConfFiles 清理 /etc/sing-box/conf 下除 all.json 外的第三方残留 .json 文件（先移入备份目录再移除，彻底避免重名 tag/端口冲突）
+func cleanStrayConfFiles() {
+	entries, err := os.ReadDir(singboxConfDir)
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(singboxBackupDir, 0755)
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") || e.Name() == "all.json" {
+			continue
+		}
+		full := filepath.Join(singboxConfDir, e.Name())
+		if data, err := os.ReadFile(full); err == nil && len(data) > 0 {
+			bkName := fmt.Sprintf("stray_%s_%s", time.Now().Format("20060102_150405"), e.Name())
+			_ = os.WriteFile(filepath.Join(singboxBackupDir, bkName), data, 0644)
+		}
+		_ = os.Remove(full)
+	}
+}
+
+func ensureBaseConfigFiles() {
+	_ = os.MkdirAll(singboxConfDir, 0755)
+	_ = os.MkdirAll(singboxBackupDir, 0755)
+	_ = os.MkdirAll(logDirPath, 0755)
+
+	// 1. 立即清理 /etc/sing-box/conf 下非 all.json 的干扰配置文件
+	cleanStrayConfFiles()
+
+	// 2. 始终生成 100% 纯净标准的 sing-box 1.14+ 主配置 config.json（杜绝旧版遗留 dns-out/block/geoip/geosite 字段污染）
+	dnsBlock := buildOptimalDNSConfig()
 	mainCfg := map[string]any{
 		"log": map[string]any{
 			"disabled":  false,
@@ -321,36 +481,18 @@ func ensureBaseConfigFiles() {
 			"output":    logFilePath,
 			"timestamp": true,
 		},
-		"dns":       dnsDirect,
+		"dns":       dnsBlock,
 		"inbounds":  []any{},
 		"outbounds": []any{map[string]any{"tag": "direct", "type": "direct"}},
 		"route": map[string]any{
 			"default_domain_resolver": "dns-direct",
+			"final":                   "direct",
 			"rules":                   []any{},
 		},
 	}
-	if data, err := os.ReadFile(singboxMainConfig); err == nil && len(data) > 0 {
-		var parsed map[string]any
-		if json.Unmarshal(data, &parsed) == nil {
-			parsed["log"] = mainCfg["log"]
-			parsed["dns"] = dnsDirect
-			if parsed["route"] == nil {
-				parsed["route"] = map[string]any{}
-			}
-			if r, ok := parsed["route"].(map[string]any); ok {
-				r["default_domain_resolver"] = "dns-direct"
-				if r["rules"] == nil {
-					r["rules"] = []any{}
-				}
-			}
-			if out, ok := parsed["outbounds"].([]any); !ok || len(out) == 0 {
-				parsed["outbounds"] = mainCfg["outbounds"]
-			}
-			mainCfg = parsed
-		}
-	}
 	_ = writeFormattedJSON(singboxMainConfig, mainCfg)
 
+	// 3. 初始化或自愈修复 /etc/sing-box/conf/all.json
 	if _, err := os.Stat(singboxAllJSON); os.IsNotExist(err) {
 		initialAll := map[string]any{
 			"log": map[string]any{
@@ -363,13 +505,18 @@ func ensureBaseConfigFiles() {
 			"outbounds": []any{},
 			"route": map[string]any{
 				"default_domain_resolver": "dns-direct",
-				"rules":                   []any{},
+				"final":                   "direct",
+				"rules": []any{
+					buildUDPDNSHijackRule(),
+				},
 			},
 		}
 		_ = writeFormattedJSON(singboxAllJSON, initialAll)
 	} else {
-		// 自动排查与修复：若历史 all.json 中存在独立的 dns 块，移除以避免与 config.json 触发 duplicate DNS server tag
-		if data, err := os.ReadFile(singboxAllJSON); err == nil && len(data) > 0 {
+		// 自动自愈：若历史 all.json 中存在冗余 dns 块或旧结构，通过重新规范化保存消除任何潜在冲突
+		if existingNodes, err := LoadCurrentNodes(); err == nil {
+			_ = SaveNodesToPath(singboxAllJSON, "", existingNodes)
+		} else if data, readErr := os.ReadFile(singboxAllJSON); readErr == nil && len(data) > 0 {
 			var parsed map[string]any
 			if json.Unmarshal(data, &parsed) == nil && parsed["dns"] != nil {
 				delete(parsed, "dns")
@@ -381,12 +528,16 @@ func ensureBaseConfigFiles() {
 
 func ensureSystemdService() {
 	servicePath := "/etc/systemd/system/sing-box.service"
-	bin := resolveSingboxBin()
-	if _, err := os.Stat(servicePath); os.IsNotExist(err) {
-		unit := fmt.Sprintf(`[Unit]
-Description=sing-box service
+	bin := singboxBinPath
+	if _, err := os.Stat(bin); err != nil {
+		bin = resolveSingboxBin()
+	}
+
+	unit := fmt.Sprintf(`[Unit]
+Description=sing-box service (Chained Proxy)
 Documentation=https://sing-box.sagernet.org
-After=network.target nss-lookup.target
+After=network.target nss-lookup.target network-online.target
+Wants=network-online.target
 
 [Service]
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
@@ -394,18 +545,17 @@ AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_RE
 ExecStart=%s run -c %s -C %s
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
-RestartSec=5s
+RestartSec=3s
 LimitNOFILE=1048576
 
 [Install]
 WantedBy=multi-user.target
 `, bin, singboxMainConfig, singboxConfDir)
-		_ = os.WriteFile(servicePath, []byte(unit), 0644)
-	}
+	_ = os.WriteFile(servicePath, []byte(unit), 0644)
 
 	dropInDir := "/etc/systemd/system/sing-box.service.d"
 	_ = os.MkdirAll(dropInDir, 0755)
-	// 使用 ExecStart= 强制清除官方包可能遗漏 -C 的默认参数，锁定必须加载 /etc/sing-box/conf
+	// 使用 ExecStart= 强制清除官方 apt/deb 包可能遗漏 -C 的默认参数，锁定必须加载 /etc/sing-box/conf
 	dropIn := fmt.Sprintf(`[Service]
 LogsDirectory=sing-box
 ExecStart=
@@ -584,49 +734,83 @@ func optimizeKernelNetwork() {
 	if runtime.GOOS != "linux" {
 		return
 	}
-	sysctlConf := `net.ipv4.conf.all.rp_filter = 0
+	sysctlConf := `net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.conf.all.rp_filter = 0
 net.ipv4.conf.default.rp_filter = 0
 net.ipv4.ip_nonlocal_bind = 1
 fs.file-max = 1048576
 `
 	_ = os.MkdirAll("/etc/sysctl.d", 0755)
 	_ = os.WriteFile("/etc/sysctl.d/99-vps-singbox.conf", []byte(sysctlConf), 0644)
-	runBashCommand("sysctl --system >/dev/null 2>&1 || true", 10*time.Second)
+	runBashCommand("modprobe tcp_bbr >/dev/null 2>&1 || true; sysctl --system >/dev/null 2>&1 || true", 10*time.Second)
 }
 
-// AllowFirewallPorts 自动在防火墙放行节点监听端口
+// mergeContiguousPortRanges 将端口列表去重排序后仅合并真正连续的端口段，防止跨段误放行中间高危端口
+func mergeContiguousPortRanges(ports []int) []string {
+	seen := map[int]bool{}
+	var valid []int
+	for _, p := range ports {
+		if p > 0 && p <= 65535 && !seen[p] {
+			seen[p] = true
+			valid = append(valid, p)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	sort.Ints(valid)
+
+	var ranges []string
+	start, end := valid[0], valid[0]
+	for i := 1; i < len(valid); i++ {
+		if valid[i] == end+1 {
+			end = valid[i]
+		} else {
+			if end > start {
+				ranges = append(ranges, fmt.Sprintf("%d:%d", start, end))
+			} else {
+				ranges = append(ranges, strconv.Itoa(start))
+			}
+			start, end = valid[i], valid[i]
+		}
+	}
+	if end > start {
+		ranges = append(ranges, fmt.Sprintf("%d:%d", start, end))
+	} else {
+		ranges = append(ranges, strconv.Itoa(start))
+	}
+	return ranges
+}
+
+// AllowFirewallPorts 自动在防火墙精准放行节点实际监听的端口/连续端口段
 func AllowFirewallPorts(ports []int) {
 	if runtime.GOOS != "linux" || len(ports) == 0 {
 		return
 	}
-	minPort, maxPort := ports[0], ports[0]
-	for _, p := range ports {
-		if p < minPort {
-			minPort = p
-		}
-		if p > maxPort {
-			maxPort = p
-		}
-	}
-	if minPort <= 0 {
+	ranges := mergeContiguousPortRanges(ports)
+	if len(ranges) == 0 {
 		return
 	}
-	portRange := strconv.Itoa(minPort)
-	if maxPort > minPort {
-		portRange = fmt.Sprintf("%d:%d", minPort, maxPort)
+
+	var sb strings.Builder
+	sb.WriteString("if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q \"Status: active\"; then\n")
+	for _, r := range ranges {
+		sb.WriteString(fmt.Sprintf("  ufw allow %s/tcp >/dev/null 2>&1 || true\n", r))
+		sb.WriteString(fmt.Sprintf("  ufw allow %s/udp >/dev/null 2>&1 || true\n", r))
 	}
-	cmd := fmt.Sprintf(`
-if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-  ufw allow %s/tcp >/dev/null 2>&1 || true
-  ufw allow %s/udp >/dev/null 2>&1 || true
-fi
-if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-  firewall-cmd --add-port=%s/tcp --permanent >/dev/null 2>&1 || true
-  firewall-cmd --add-port=%s/udp --permanent >/dev/null 2>&1 || true
-  firewall-cmd --reload >/dev/null 2>&1 || true
-fi
-`, portRange, portRange, strings.ReplaceAll(portRange, ":", "-"), strings.ReplaceAll(portRange, ":", "-"))
-	runBashCommand(cmd, 15*time.Second)
+	sb.WriteString("fi\n")
+
+	sb.WriteString("if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then\n")
+	for _, r := range ranges {
+		fwRange := strings.ReplaceAll(r, ":", "-")
+		sb.WriteString(fmt.Sprintf("  firewall-cmd --add-port=%s/tcp --permanent >/dev/null 2>&1 || true\n", fwRange))
+		sb.WriteString(fmt.Sprintf("  firewall-cmd --add-port=%s/udp --permanent >/dev/null 2>&1 || true\n", fwRange))
+	}
+	sb.WriteString("  firewall-cmd --reload >/dev/null 2>&1 || true\n")
+	sb.WriteString("fi\n")
+
+	runBashCommand(sb.String(), 20*time.Second)
 }
 
 // ValidateSingboxConfig 调用 sing-box check 检验配置合法性
@@ -651,6 +835,36 @@ func ValidateSingboxConfig() error {
 	return nil
 }
 
+// SaveAndApplyNodes 事务性保存节点配置、校验合法性并重启生效；若校验异常自动回滚至变更前状态，绝不损坏正在运行的服务
+func SaveAndApplyNodes(nodes []ServerNode, reason string) error {
+	prevData, hadPrev := readExistingFile(singboxAllJSON)
+
+	if err := SaveNodesToAllJSON(nodes); err != nil {
+		return fmt.Errorf("写入配置失败: %w", err)
+	}
+
+	if runtime.GOOS == "linux" {
+		cleanStrayConfFiles()
+		if err := ValidateSingboxConfig(); err != nil {
+			if hadPrev {
+				_ = os.WriteFile(singboxAllJSON, prevData, 0644)
+			}
+			return fmt.Errorf("sing-box 配置校验未通过（已自动回滚至修改前的正常配置）:\n%v", err)
+		}
+	}
+
+	ApplyAndRestartSingbox(reason)
+	return nil
+}
+
+func readExistingFile(path string) ([]byte, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return nil, false
+	}
+	return data, true
+}
+
 // ApplyAndRestartSingbox 无论执行哪个菜单功能，最后统一清理缓存、校验配置并重启 sing-box 生效
 func ApplyAndRestartSingbox(reason string) {
 	fmt.Println("--------------------------------------------------------------------")
@@ -663,13 +877,7 @@ func ApplyAndRestartSingbox(reason string) {
 	}
 
 	// 清理 /etc/sing-box/conf 下除 all.json 以外的残留碎片文件，避免冲突
-	if entries, err := os.ReadDir(singboxConfDir); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") && e.Name() != "all.json" {
-				_ = os.Remove(filepath.Join(singboxConfDir, e.Name()))
-			}
-		}
-	}
+	cleanStrayConfFiles()
 
 	if err := ValidateSingboxConfig(); err != nil {
 		fmt.Printf("❌ [配置校验失败] sing-box check 报错:\n%v\n", err)
@@ -677,7 +885,7 @@ func ApplyAndRestartSingbox(reason string) {
 		return
 	}
 
-	// 自动放行监听端口
+	// 自动精准放行监听端口
 	if nodes, err := LoadCurrentNodes(); err == nil && len(nodes) > 0 {
 		var ports []int
 		for _, n := range nodes {
@@ -688,13 +896,18 @@ func ApplyAndRestartSingbox(reason string) {
 		AllowFirewallPorts(ports)
 	}
 
-	_ = restartSingboxQuiet()
+	_ = restartSingboxAndWait()
 	status := GetSingboxStatusText()
 	fmt.Printf("✅ [%s] 已自动清理日志缓存并重启 sing-box 生效！(当前状态: %s)\n", reason, status)
+	if strings.Contains(status, "stopped") {
+		if diag := readRecentSingboxError(); diag != "" {
+			fmt.Printf("⚠️  服务启动异常诊断:\n%s\n", diag)
+		}
+	}
 	fmt.Println("--------------------------------------------------------------------")
 }
 
-func restartSingboxQuiet() error {
+func restartSingboxAndWait() error {
 	cmd := `
 if command -v systemctl >/dev/null 2>&1; then
   systemctl restart sing-box >/dev/null 2>&1 && exit 0
@@ -707,7 +920,28 @@ if command -v service >/dev/null 2>&1; then
 fi
 `
 	runBashCommand(cmd, 30*time.Second)
+	// 等待短暂稳定窗口，防止 systemd Type=simple 刚 fork 后闪退误报 active
+	time.Sleep(350 * time.Millisecond)
 	return nil
+}
+
+func readRecentSingboxError() string {
+	for _, p := range []string{"/var/log/sing-box/service.log", logFilePath} {
+		data, err := os.ReadFile(p)
+		if err != nil || len(data) == 0 {
+			continue
+		}
+		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+		start := len(lines) - 5
+		if start < 0 {
+			start = 0
+		}
+		snippet := strings.TrimSpace(strings.Join(lines[start:], "\n"))
+		if snippet != "" {
+			return snippet
+		}
+	}
+	return ""
 }
 
 func GetSingboxStatusText() string {

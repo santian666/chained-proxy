@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -11,7 +12,13 @@ import (
 	"strings"
 )
 
-var stdinReader = bufio.NewReader(os.Stdin)
+const stdinBufferSize = 256 * 1024
+
+func newStdinReader(r io.Reader) *bufio.Reader {
+	return bufio.NewReaderSize(r, stdinBufferSize)
+}
+
+var stdinReader = newStdinReader(os.Stdin)
 
 func main() {
 	// 0. 接管控制终端输入（防止因 curl | bash 管道传入导致 EOF 死循环与按键无法读取）
@@ -71,7 +78,7 @@ func main() {
 // ==================== 菜单 1：新增节点 ====================
 func handleMenuAddNode(primaryIP string) {
 	fmt.Println("\n-------------------- [ 1. 新增节点 ] --------------------")
-	inboundProto, realitySNI, ok := promptInboundProtocol()
+	inboundProto, sni, ok := promptInboundProtocol()
 	if !ok {
 		return
 	}
@@ -106,13 +113,21 @@ func handleMenuAddNode(primaryIP string) {
 		defaultPort := NextAvailableStartPort(nodes, count, 20000)
 		portStr := promptLine(fmt.Sprintf("请输入起始监听端口 [回车默认 %d]: ", defaultPort))
 		startPort, err := strconv.Atoi(portStr)
-		if err != nil || startPort <= 0 || startPort+count-1 > 65535 {
+		if err != nil || startPort <= 0 || startPort > 65535 {
 			startPort = defaultPort
 		}
 
+		ports, skipped := AllocateFreePorts(nodes, startPort, count, "::")
+		if len(ports) < count {
+			fmt.Println("❌ 可用空闲端口不足，已取消。")
+			return
+		}
+		if skipped && portStr != "" {
+			fmt.Println("💡 检测到部分指定端口已被占用，已自动顺延跳过冲突端口。")
+		}
+
 		for i := 0; i < count; i++ {
-			port := startPort + i
-			n := BuildNewNode(inboundProto, "::", port, realitySNI, "direct", "", nil, primaryIP)
+			n := BuildNewNode(inboundProto, "::", ports[i], sni, "direct", "", nil, primaryIP)
 			nodes = append(nodes, n)
 			created = append(created, n)
 		}
@@ -126,7 +141,7 @@ func handleMenuAddNode(primaryIP string) {
 			return
 		}
 
-		// 1.5秒并发快速探活提醒
+		// 并发快速探活提醒
 		socksList = confirmSocks5Liveness(socksList)
 		if len(socksList) == 0 {
 			fmt.Println("⚠️  没有可用的 SOCKS5 节点，已取消。")
@@ -142,26 +157,31 @@ func handleMenuAddNode(primaryIP string) {
 		defaultPort := NextAvailableStartPort(nodes, count, 20000)
 		portStr := promptLine(fmt.Sprintf("请输入起始监听端口 [回车默认 %d]: ", defaultPort))
 		startPort, err := strconv.Atoi(portStr)
-		if err != nil || startPort <= 0 || startPort+count-1 > 65535 {
+		if err != nil || startPort <= 0 || startPort > 65535 {
 			startPort = defaultPort
 		}
 
+		ports, skipped := AllocateFreePorts(nodes, startPort, count, "::")
+		if len(ports) < count {
+			fmt.Println("❌ 可用空闲端口不足，已取消。")
+			return
+		}
+		if skipped && portStr != "" {
+			fmt.Println("💡 检测到部分指定端口已被占用，已自动顺延跳过冲突端口。")
+		}
+
 		for i := 0; i < count; i++ {
-			port := startPort + i
 			ep := socksList[i%len(socksList)]
-			n := BuildNewNode(inboundProto, "::", port, realitySNI, "socks", "", &ep, primaryIP)
+			n := BuildNewNode(inboundProto, "::", ports[i], sni, "socks", "", &ep, primaryIP)
 			nodes = append(nodes, n)
 			created = append(created, n)
 		}
 	}
 
-	if err := SaveNodesToAllJSON(nodes); err != nil {
-		fmt.Printf("❌ 保存配置失败: %v\n", err)
+	if err := SaveAndApplyNodes(nodes, "1.新增节点"); err != nil {
+		fmt.Printf("❌ %v\n", err)
 		return
 	}
-
-	// 强制重启一次 sing-box 生效
-	ApplyAndRestartSingbox("1.新增节点")
 
 	// 打印本次生成的节点结果并保存带时间戳文件
 	printAndSaveOperationNodes("新增", created, primaryIP)
@@ -218,7 +238,7 @@ func handleMenuAddMultiIPNodes(primaryIP string, allIPs []string) {
 		targetIPs = allIPs
 	}
 
-	inboundProto, realitySNI, ok := promptInboundProtocol()
+	inboundProto, sni, ok := promptInboundProtocol()
 	if !ok {
 		return
 	}
@@ -226,26 +246,31 @@ func handleMenuAddMultiIPNodes(primaryIP string, allIPs []string) {
 	defaultPort := NextAvailableStartPort(nodes, len(targetIPs), 20000)
 	portStr := promptLine(fmt.Sprintf("请输入起始监听端口 [回车默认 %d]: ", defaultPort))
 	startPort, err := strconv.Atoi(portStr)
-	if err != nil || startPort <= 0 || startPort+len(targetIPs)-1 > 65535 {
+	if err != nil || startPort <= 0 || startPort > 65535 {
 		startPort = defaultPort
+	}
+
+	ports, skipped := AllocateFreePorts(nodes, startPort, len(targetIPs), "::")
+	if len(ports) < len(targetIPs) {
+		fmt.Println("❌ 可用空闲端口不足，已取消。")
+		return
+	}
+	if skipped && portStr != "" {
+		fmt.Println("💡 检测到部分指定端口已被占用，已自动顺延跳过冲突端口。")
 	}
 
 	var created []ServerNode
 	for i, ip := range targetIPs {
-		port := startPort + i
-		// 多IP节点固定为 Direct 直连，且入站监听该 IP、出站绑定 inet4_bind_address 为该 IP
-		n := BuildNewNode(inboundProto, ip, port, realitySNI, "direct", ip, nil, primaryIP)
+		// 多IP节点固定为 Direct 直连，且入站监听该 IP、出站绑定 inet4_bind_address 为该 IP 并锁定 ipv4_only
+		n := BuildNewNode(inboundProto, ip, ports[i], sni, "direct", ip, nil, primaryIP)
 		nodes = append(nodes, n)
 		created = append(created, n)
 	}
 
-	if err := SaveNodesToAllJSON(nodes); err != nil {
-		fmt.Printf("❌ 保存配置失败: %v\n", err)
+	if err := SaveAndApplyNodes(nodes, "2.新增多IP节点"); err != nil {
+		fmt.Printf("❌ %v\n", err)
 		return
 	}
-
-	// 强制重启一次 sing-box 生效
-	ApplyAndRestartSingbox("2.新增多IP节点")
 
 	// 打印本次新增的多IP节点结果并保存带时间戳文件
 	printAndSaveOperationNodes("多IP", created, primaryIP)
@@ -303,8 +328,8 @@ func handleMenuModifySocks5Outbound(primaryIP string) {
 		return
 	}
 
-	if err := SaveNodesToAllJSON(allNodes); err != nil {
-		fmt.Printf("❌ 保存更新后的配置失败: %v\n", err)
+	if err := SaveAndApplyNodes(allNodes, "3.修改落地"); err != nil {
+		fmt.Printf("❌ %v\n", err)
 		return
 	}
 
@@ -312,9 +337,6 @@ func handleMenuModifySocks5Outbound(primaryIP string) {
 	if len(unmatched) > 0 {
 		fmt.Printf("ℹ️  另有 %d 条输入的 SOCKS5 未在现有节点中找到对应 IP。\n", len(unmatched))
 	}
-
-	// 强制重启一次 sing-box 生效
-	ApplyAndRestartSingbox("3.修改落地")
 
 	// 打印本次修改落地涉及的节点结果并保存带时间戳文件
 	printAndSaveOperationNodes("改落地", updatedNodes, primaryIP)
@@ -384,12 +406,12 @@ func handleMenuEditConfig() {
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr
 			_ = cmd.Run()
-			stdinReader = bufio.NewReader(os.Stdin)
+			stdinReader = newStdinReader(os.Stdin)
 		} else {
 			fmt.Println("ℹ️  当前非 Linux 终端，跳过外部编辑器调用。")
 		}
 
-		// 检查 JSON 合法性及 sing-box check
+		// 检查 JSON 合法性、自动剥离冗余 dns 块防重名冲突，并运行 sing-box check
 		newData, err := os.ReadFile(singboxAllJSON)
 		if err != nil {
 			fmt.Printf("❌ 读取修改后的文件失败: %v\n", err)
@@ -398,19 +420,29 @@ func handleMenuEditConfig() {
 		var tmp map[string]any
 		if jsonErr := json.Unmarshal(newData, &tmp); jsonErr != nil {
 			fmt.Printf("\n❌ 检测到 JSON 格式语法错误: %v\n", jsonErr)
-		} else if checkErr := ValidateSingboxConfig(); checkErr != nil {
-			fmt.Printf("\n❌ sing-box 配置校验未通过:\n%v\n", checkErr)
 		} else {
-			// 强制保留日志防爆盘级别
-			tmp["log"] = map[string]any{
+			if tmp["dns"] != nil {
+				delete(tmp, "dns")
+				fmt.Println("💡 已自动清理 all.json 中多余的 dns 块（全局 DNS 由 /etc/sing-box/config.json 统一管理，防止重名标签冲突）。")
+			}
+			// 强制保留日志防爆盘级别后再执行落盘与 sing-box check
+			logObj := map[string]any{
 				"disabled":  false,
 				"level":     "warn",
-				"output":    logFilePath,
 				"timestamp": true,
 			}
+			if runtime.GOOS == "linux" {
+				logObj["output"] = logFilePath
+			}
+			tmp["log"] = logObj
 			_ = writeFormattedJSON(singboxAllJSON, tmp)
-			fmt.Println("\n✅ 配置文件语法校验通过！")
-			break
+
+			if checkErr := ValidateSingboxConfig(); checkErr != nil {
+				fmt.Printf("\n❌ sing-box 配置校验未通过:\n%v\n", checkErr)
+			} else {
+				fmt.Println("\n✅ 配置文件语法校验通过！")
+				break
+			}
 		}
 
 		fmt.Println("请选择如何处理:")
@@ -474,8 +506,8 @@ func handleMenuDeleteNodes(primaryIP string) {
 		return
 	}
 
-	if err := SaveNodesToAllJSON(remaining); err != nil {
-		fmt.Printf("❌ 保存配置失败: %v\n", err)
+	if err := SaveAndApplyNodes(remaining, "6.删除节点"); err != nil {
+		fmt.Printf("❌ %v\n", err)
 		return
 	}
 
@@ -485,13 +517,11 @@ func handleMenuDeleteNodes(primaryIP string) {
 	} else {
 		fmt.Printf("✅ 已成功删除 %d 个节点（剩余 0 个节点）！\n", len(deleted))
 	}
-	// 强制重启一次 sing-box 生效
-	ApplyAndRestartSingbox("6.删除节点")
 }
 
 // ==================== 交互与打印辅助函数 ====================
 
-func promptInboundProtocol() (proto string, realitySNI string, ok bool) {
+func promptInboundProtocol() (proto string, sni string, ok bool) {
 	fmt.Println("请选择入站协议 (Inbound，仅限以下 3 种):")
 	fmt.Println("  1) VLESS + Reality")
 	fmt.Println("  2) AnyTLS")
@@ -502,11 +532,11 @@ func promptInboundProtocol() (proto string, realitySNI string, ok bool) {
 	}
 	switch inChoice {
 	case "1":
-		sni := promptLine("请输入 Reality 伪装域名 SNI [回车默认 stock.adobe.com]: ")
-		if sni == "" {
-			sni = "stock.adobe.com"
+		sniInput := promptLine("请输入 Reality 伪装域名 SNI [回车默认 stock.adobe.com]: ")
+		if sniInput == "" {
+			sniInput = "stock.adobe.com"
 		}
-		return "vless-reality", sni, true
+		return "vless-reality", sniInput, true
 	case "2":
 		return "anytls", "bing.com", true
 	case "3":
@@ -579,7 +609,7 @@ func resolveFriendlyEditor() string {
 		}
 	}
 	if runtime.GOOS == "linux" {
-		runBashCommand("if command -v apt-get >/dev/null 2>&1; then apt-get update -y && apt-get install -y nano; elif command -v yum >/dev/null 2>&1; then yum install -y nano; fi", 30*1e9)
+		runBashCommand("if command -v apt-get >/dev/null 2>&1; then apt-get update -y && apt-get install -y nano; elif command -v yum >/dev/null 2>&1; then yum install -y nano; elif command -v dnf >/dev/null 2>&1; then dnf install -y nano; elif command -v apk >/dev/null 2>&1; then apk add --no-cache nano; fi", 30*1e9)
 		if p, err := exec.LookPath("nano"); err == nil && p != "" {
 			return "nano"
 		}
@@ -596,7 +626,7 @@ func initTerminalStdin() {
 	if err != nil || (fi.Mode()&os.ModeCharDevice) == 0 {
 		if tty, openErr := os.OpenFile("/dev/tty", os.O_RDWR, 0); openErr == nil {
 			os.Stdin = tty
-			stdinReader = bufio.NewReader(os.Stdin)
+			stdinReader = newStdinReader(os.Stdin)
 		}
 	}
 }
@@ -606,11 +636,15 @@ func promptLine(prompt string) string {
 	for {
 		line, err := stdinReader.ReadString('\n')
 		if err != nil {
+			// 若读取到了最后一行但未以换行符结尾，先处理已输入内容
+			if trimmed := strings.TrimSpace(line); trimmed != "" {
+				return trimmed
+			}
 			// 若当前是非字符终端或读到了 EOF（管道被对端关闭）
 			if runtime.GOOS == "linux" {
 				if tty, openErr := os.OpenFile("/dev/tty", os.O_RDWR, 0); openErr == nil {
 					os.Stdin = tty
-					stdinReader = bufio.NewReader(os.Stdin)
+					stdinReader = newStdinReader(os.Stdin)
 					continue
 				}
 			}

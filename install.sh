@@ -15,17 +15,17 @@ if [ "$(id -u)" != "0" ]; then
     exit 1
 fi
 
-# 自动检测并安装 curl / wget（防止精简版系统缺少网络下载工具）
+# 自动检测并安装 curl / wget / ca-certificates（防止精简版系统缺少网络下载工具或根证书）
 if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
     echo -e "${YELLOW}检测到系统缺少 curl 与 wget 下载工具，正在自动安装...${PLAIN}"
     if command -v apt-get >/dev/null 2>&1; then
-        apt-get update -y && apt-get install -y curl wget
+        apt-get update -y && apt-get install -y curl wget ca-certificates
     elif command -v yum >/dev/null 2>&1; then
-        yum install -y curl wget
+        yum install -y curl wget ca-certificates
     elif command -v dnf >/dev/null 2>&1; then
-        dnf install -y curl wget
+        dnf install -y curl wget ca-certificates
     elif command -v apk >/dev/null 2>&1; then
-        apk add --no-cache curl wget
+        apk add --no-cache curl wget ca-certificates bash
     fi
 fi
 
@@ -52,22 +52,27 @@ fi
 
 INSTALL_PATH="/usr/local/bin/vps"
 ALIAS_PATH="/usr/local/bin/chained-proxy"
+TMP_BIN="/usr/local/bin/.vps.tmp.$$"
+TMP_ALIAS="/usr/local/bin/.chained-proxy.tmp.$$"
 mkdir -p /usr/local/bin
+trap 'rm -f "$TMP_BIN" "$TMP_ALIAS"' EXIT
 
 echo -e "${GREEN}正在从 GitHub 下载 Chained Proxy 最新版本...${PLAIN}"
 
 download_file() {
     local target_path="$1"
-    local url1="https://raw.githubusercontent.com/santian666/chained-proxy/main/bin/${BIN_NAME}"
-    local url2="https://raw.githubusercontent.com/santian666/vps-management/main/bin/${BIN_NAME}"
+    local ts
+    ts=$(date +%s 2>/dev/null || echo 0)
+    local url1="https://raw.githubusercontent.com/santian666/chained-proxy/main/bin/${BIN_NAME}?t=${ts}"
+    local url2="https://raw.githubusercontent.com/santian666/vps-management/main/bin/${BIN_NAME}?t=${ts}"
 
     if command -v curl >/dev/null 2>&1; then
-        if ! curl -fsSL --connect-timeout 10 --retry 3 "$url1" -o "$target_path" 2>/dev/null; then
-            curl -fsSL --connect-timeout 10 --retry 3 "$url2" -o "$target_path"
+        if ! curl -fsSL --connect-timeout 10 --max-time 120 --retry 3 "$url1" -o "$target_path" 2>/dev/null; then
+            curl -fsSL --connect-timeout 10 --max-time 120 --retry 3 "$url2" -o "$target_path"
         fi
     elif command -v wget >/dev/null 2>&1; then
-        if ! wget -qO "$target_path" --timeout=15 --tries=3 "$url1" 2>/dev/null; then
-            wget -qO "$target_path" --timeout=15 --tries=3 "$url2"
+        if ! wget -qO "$target_path" --timeout=30 --tries=3 "$url1" 2>/dev/null; then
+            wget -qO "$target_path" --timeout=30 --tries=3 "$url2"
         fi
     else
         echo -e "${RED}错误：未找到 curl 或 wget，无法下载程序文件！${PLAIN}"
@@ -75,10 +80,18 @@ download_file() {
     fi
 }
 
-download_file "$INSTALL_PATH"
-chmod +x "$INSTALL_PATH"
-cp -f "$INSTALL_PATH" "$ALIAS_PATH" 2>/dev/null || true
-chmod +x "$ALIAS_PATH" 2>/dev/null || true
+# 先下载到临时文件并校验完整性，再通过 mv 原子替换（彻底解决程序正在运行时覆盖报 Text file busy 的问题，且带时间戳参数绕过 CDN 旧缓存）
+download_file "$TMP_BIN"
+if [ ! -s "$TMP_BIN" ]; then
+    echo -e "${RED}错误：下载的文件为空，请检查服务器至 GitHub 的网络连接！${PLAIN}"
+    exit 1
+fi
+
+chmod +x "$TMP_BIN"
+cp -f "$TMP_BIN" "$TMP_ALIAS"
+chmod +x "$TMP_ALIAS"
+mv -f "$TMP_BIN" "$INSTALL_PATH"
+mv -f "$TMP_ALIAS" "$ALIAS_PATH" 2>/dev/null || true
 
 echo -e "===================================================================="
 echo -e "${GREEN}Chained Proxy 安装成功！${PLAIN}"
@@ -88,7 +101,6 @@ echo ""
 
 # 自动运行管理程序
 if [ -t 0 ]; then
-    # 当前已处于交互终端中
     exec "$INSTALL_PATH"
 elif [ -e /dev/tty ]; then
     # 通过管道 (curl ... | bash) 执行时，将标准输入重定向回终端 /dev/tty，防止输入流断开导致死循环与无法键入

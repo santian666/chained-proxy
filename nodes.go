@@ -8,22 +8,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"runtime"
 )
 
 // ServerNode 表示当前服务器上的一个完整节点（对应 all.json 中的一对 inbound + outbound + route rule）
 type ServerNode struct {
 	InboundTag   string         // all.json 内部唯一 tag，例如 "1.2.3.4_20000"
-	ProtocolName string         // 协议显示名（直连为本机IP，SOCKS5出站为SOCKS5的IP）
+	ProtocolName string         // 协议显示名（直连为本机IP，SOCKS5出站为SOCKS5的IP/域名）
 	InboundType  string         // "vless-reality", "anytls", "socks" (兼容已有其他类型)
 	ListenHost   string         // 监听地址 "::" 或特定本机多网卡IP
 	ListenPort   int            // 监听端口
@@ -36,7 +37,7 @@ type ServerNode struct {
 	ShortID      string         // Reality short_id
 	OutboundType string         // "direct" 或 "socks"
 	BindIP       string         // Direct 绑定的 inet4_bind_address
-	SocksHost    string         // 出站 SOCKS5 IP
+	SocksHost    string         // 出站 SOCKS5 IP 或域名
 	SocksPort    int            // 出站 SOCKS5 端口
 	SocksUser    string         // 出站 SOCKS5 账号
 	SocksPass    string         // 出站 SOCKS5 密码
@@ -54,13 +55,14 @@ type Socks5Endpoint struct {
 }
 
 func (s Socks5Endpoint) FullText() string {
+	hostPort := net.JoinHostPort(s.Host, strconv.Itoa(s.Port))
 	if s.Username != "" || s.Password != "" {
-		return fmt.Sprintf("%s:%d:%s:%s", s.Host, s.Port, s.Username, s.Password)
+		return fmt.Sprintf("%s:%s:%s", hostPort, s.Username, s.Password)
 	}
-	return fmt.Sprintf("%s:%d", s.Host, s.Port)
+	return hostPort
 }
 
-// NodeIP 返回节点的“节点IP”：直连模式返回本机IP，SOCKS5出站模式返回SOCKS5的IP
+// NodeIP 返回节点的“节点IP”：直连模式返回本机IP，SOCKS5出站模式返回SOCKS5的IP/域名
 func (n ServerNode) NodeIP(primaryLocalIP string) string {
 	if strings.EqualFold(n.OutboundType, "socks") && n.SocksHost != "" {
 		return n.SocksHost
@@ -90,15 +92,17 @@ func (n ServerNode) FullSocks5OutboundText() string {
 	if !strings.EqualFold(n.OutboundType, "socks") || n.SocksHost == "" {
 		return ""
 	}
+	hostPort := net.JoinHostPort(n.SocksHost, strconv.Itoa(n.SocksPort))
 	if n.SocksUser != "" || n.SocksPass != "" {
-		return fmt.Sprintf("%s:%d:%s:%s", n.SocksHost, n.SocksPort, n.SocksUser, n.SocksPass)
+		return fmt.Sprintf("%s:%s:%s", hostPort, n.SocksUser, n.SocksPass)
 	}
-	return fmt.Sprintf("%s:%d", n.SocksHost, n.SocksPort)
+	return hostPort
 }
 
 // ShareLink 生成标准协议分享链接，链接 # 后面的名称固定为节点 IP（直连为本机IP，SOCKS5出为SOCKS5的IP）
 func (n ServerNode) ShareLink(primaryLocalIP string) string {
 	host := n.EntryHost(primaryLocalIP)
+	hostPort := net.JoinHostPort(host, strconv.Itoa(n.ListenPort))
 	nodeIP := n.NodeIP(primaryLocalIP)
 	remark := url.QueryEscape(nodeIP)
 
@@ -110,23 +114,23 @@ func (n ServerNode) ShareLink(primaryLocalIP string) string {
 		}
 		if pubKey != "" {
 			sni := emptyFallback(n.ServerName, "stock.adobe.com")
-			return fmt.Sprintf("vless://%s@%s:%d?encryption=none&flow=xtls-rprx-vision&fp=firefox&pbk=%s&security=reality&sid=%s&sni=%s&type=tcp#%s",
-				n.UUID, host, n.ListenPort, pubKey, n.ShortID, url.QueryEscape(sni), remark)
+			return fmt.Sprintf("vless://%s@%s?encryption=none&flow=xtls-rprx-vision&fp=firefox&pbk=%s&security=reality&sid=%s&sni=%s&type=tcp#%s",
+				n.UUID, hostPort, pubKey, n.ShortID, url.QueryEscape(sni), remark)
 		}
-		return fmt.Sprintf("vless://%s@%s:%d?encryption=none&security=tls&sni=%s&type=tcp#%s",
-			n.UUID, host, n.ListenPort, url.QueryEscape(emptyFallback(n.ServerName, host)), remark)
+		return fmt.Sprintf("vless://%s@%s?encryption=none&security=tls&sni=%s&type=tcp#%s",
+			n.UUID, hostPort, url.QueryEscape(emptyFallback(n.ServerName, host)), remark)
 
 	case "anytls":
 		sni := emptyFallback(n.ServerName, "bing.com")
 		pass := emptyFallback(n.UUID, n.Password)
-		return fmt.Sprintf("anytls://%s@%s:%d?allowInsecure=1&insecure=1&security=tls&sni=%s#%s",
-			pass, host, n.ListenPort, url.QueryEscape(sni), remark)
+		return fmt.Sprintf("anytls://%s@%s?allowInsecure=1&insecure=1&security=tls&sni=%s#%s",
+			pass, hostPort, url.QueryEscape(sni), remark)
 
 	case "socks":
-		return fmt.Sprintf("%s:%d:%s:%s", host, n.ListenPort, n.Username, n.Password)
+		return fmt.Sprintf("%s:%s:%s", hostPort, n.Username, n.Password)
 
 	default:
-		return fmt.Sprintf("%s://%s@%s:%d#%s", n.InboundType, emptyFallback(n.UUID, n.Password), host, n.ListenPort, remark)
+		return fmt.Sprintf("%s://%s@%s#%s", n.InboundType, emptyFallback(n.UUID, n.Password), hostPort, remark)
 	}
 }
 
@@ -145,6 +149,16 @@ func (n ServerNode) DeliveryLine(primaryLocalIP string) string {
 // 格式：节点序号---节点IP----协议
 func (n ServerNode) ListViewLine(index int, primaryLocalIP string) string {
 	return fmt.Sprintf("%d---%s----%s", index, n.NodeIP(primaryLocalIP), n.ShareLink(primaryLocalIP))
+}
+
+// buildUDPDNSHijackRule 拦截客户端通过隧道发来的原始 UDP 53 DNS 查询并交由本机权威 DNS 模块解析
+// 解决绝大部分住宅/商业 SOCKS5 落地不支持 UDP ASSOCIATE 导致的客户端 TUN/全局模式 DNS 解析报错问题，同时不影响 TCP 域名远端解析
+func buildUDPDNSHijackRule() map[string]any {
+	return map[string]any{
+		"network": "udp",
+		"port":    53,
+		"action":  "hijack-dns",
+	}
 }
 
 // LoadCurrentNodes 从 /etc/sing-box/conf/all.json 加载并解析所有节点
@@ -188,9 +202,14 @@ func LoadNodesFromPath(path string) ([]ServerNode, error) {
 	for _, raw := range rules {
 		if rule, ok := raw.(map[string]any); ok {
 			outTag := asString(rule["outbound"])
+			if outTag == "" {
+				continue
+			}
 			if inList, ok := rule["inbound"].([]any); ok {
 				for _, inTag := range inList {
-					routeByInbound[asString(inTag)] = outTag
+					if s := asString(inTag); s != "" {
+						routeByInbound[s] = outTag
+					}
 				}
 			} else if inStr := asString(rule["inbound"]); inStr != "" {
 				routeByInbound[inStr] = outTag
@@ -292,15 +311,34 @@ func SaveNodesToPath(allJSONPath, backupDir string, nodes []ServerNode) error {
 
 	inbounds := make([]any, 0, len(nodes))
 	outbounds := make([]any, 0, len(nodes))
-	rules := make([]any, 0, len(nodes))
+	rules := make([]any, 0, len(nodes)+1)
 
-	for _, n := range nodes {
-		inTag := n.InboundTag
+	// 置顶 UDP 53 hijack-dns 规则（不干扰 TCP 域名远端解析，彻底消除住宅 SOCKS5 无 UDP Associate 导致的 DNS 报错）
+	rules = append(rules, buildUDPDNSHijackRule())
+
+	usedTags := map[string]bool{}
+	for idx, n := range nodes {
+		baseTag := strings.TrimSpace(n.InboundTag)
+		if baseTag == "" {
+			proto := emptyFallback(n.ProtocolName, "node")
+			baseTag = fmt.Sprintf("%s_%d", proto, n.ListenPort)
+		}
+		inTag := baseTag
+		if usedTags[inTag] {
+			inTag = fmt.Sprintf("%s_%d", baseTag, idx+1)
+		}
+		usedTags[inTag] = true
 		outTag := inTag + "-out"
+
 		ib := cloneMap(n.RawInbound)
 		ib["tag"] = inTag
+		// 清理历史可能残留的已废弃入站 sniff 字段，兼容 sing-box 1.14+
+		delete(ib, "sniff")
+		delete(ib, "sniff_override_destination")
+
 		ob := cloneMap(n.RawOutbound)
 		ob["tag"] = outTag
+		delete(ob, "domain_strategy")
 
 		inbounds = append(inbounds, ib)
 		outbounds = append(outbounds, ob)
@@ -319,12 +357,14 @@ func SaveNodesToPath(allJSONPath, backupDir string, nodes []ServerNode) error {
 		logObj["output"] = logFilePath
 	}
 
+	// 注意：此处严禁写入重复的 "dns" 块（全局 DNS 由 /etc/sing-box/config.json 唯一权威定义），彻底根除 duplicate DNS server tag
 	all := map[string]any{
 		"log":       logObj,
 		"inbounds":  inbounds,
 		"outbounds": outbounds,
 		"route": map[string]any{
 			"default_domain_resolver": "dns-direct",
+			"final":                   "direct",
 			"rules":                   rules,
 		},
 	}
@@ -332,7 +372,7 @@ func SaveNodesToPath(allJSONPath, backupDir string, nodes []ServerNode) error {
 }
 
 // BuildNewNode 构建单个新节点（支持入站：vless-reality / anytls / socks；出站：direct / socks）
-func BuildNewNode(inboundProto string, listenHost string, port int, realitySNI string, outboundProto string, bindIP string, socks *Socks5Endpoint, primaryLocalIP string) ServerNode {
+func BuildNewNode(inboundProto string, listenHost string, port int, sniInput string, outboundProto string, bindIP string, socks *Socks5Endpoint, primaryLocalIP string) ServerNode {
 	var protocolName string
 	if strings.EqualFold(outboundProto, "socks") && socks != nil {
 		protocolName = socks.Host
@@ -358,13 +398,14 @@ func BuildNewNode(inboundProto string, listenHost string, port int, realitySNI s
 	socksPass := randomLetters(8)
 	privKey, pubKey := realityKeyPair()
 	shortID := randomHex(8)
-	if strings.TrimSpace(realitySNI) == "" {
-		realitySNI = "stock.adobe.com"
-	}
 
 	var ib map[string]any
 	switch strings.ToLower(inboundProto) {
 	case "vless-reality", "1":
+		realitySNI := strings.TrimSpace(sniInput)
+		if realitySNI == "" {
+			realitySNI = "stock.adobe.com"
+		}
 		inboundProto = "vless-reality"
 		ib = map[string]any{
 			"tag":         inTag,
@@ -392,6 +433,10 @@ func BuildNewNode(inboundProto string, listenHost string, port int, realitySNI s
 			},
 		}
 	case "anytls", "2":
+		anytlsSNI := strings.TrimSpace(sniInput)
+		if anytlsSNI == "" {
+			anytlsSNI = "bing.com"
+		}
 		inboundProto = "anytls"
 		ib = map[string]any{
 			"tag":         inTag,
@@ -406,7 +451,7 @@ func BuildNewNode(inboundProto string, listenHost string, port int, realitySNI s
 			},
 			"tls": map[string]any{
 				"enabled":          true,
-				"server_name":      "bing.com",
+				"server_name":      anytlsSNI,
 				"certificate_path": tlsCertPath,
 				"key_path":         tlsKeyPath,
 			},
@@ -449,11 +494,20 @@ func BuildNewNode(inboundProto string, listenHost string, port int, realitySNI s
 		}
 		if bindIP != "" {
 			ob["inet4_bind_address"] = bindIP
+			// 多 IPv4 站群绑定模式下强制仅解析 IPv4 A 记录，防止双栈服务器所有节点流量从共享 IPv6 出口泄漏导致串号
+			if parsed := net.ParseIP(bindIP); parsed != nil && parsed.To4() != nil {
+				ob["domain_resolver"] = map[string]any{
+					"server":   "dns-direct",
+					"strategy": "ipv4_only",
+				}
+			}
 		}
 	}
 
 	node := parseServerNodePair(ib, ob)
-	node.PublicKey = pubKey
+	if inboundProto == "vless-reality" {
+		node.PublicKey = pubKey
+	}
 	return node
 }
 
@@ -461,7 +515,8 @@ func BuildNewNode(inboundProto string, listenHost string, port int, realitySNI s
 func UpdateSocks5OutboundsByIP(nodes []ServerNode, updates []Socks5Endpoint) ([]ServerNode, []ServerNode, []Socks5Endpoint) {
 	updatesByIP := map[string][]Socks5Endpoint{}
 	for _, u := range updates {
-		updatesByIP[u.Host] = append(updatesByIP[u.Host], u)
+		key := strings.ToLower(u.Host)
+		updatesByIP[key] = append(updatesByIP[key], u)
 	}
 	usedPerIP := map[string]int{}
 	matchedIPs := map[string]bool{}
@@ -472,14 +527,15 @@ func UpdateSocks5OutboundsByIP(nodes []ServerNode, updates []Socks5Endpoint) ([]
 		if !strings.EqualFold(n.OutboundType, "socks") || n.SocksHost == "" {
 			continue
 		}
-		candidates, ok := updatesByIP[n.SocksHost]
+		key := strings.ToLower(n.SocksHost)
+		candidates, ok := updatesByIP[key]
 		if !ok || len(candidates) == 0 {
 			continue
 		}
-		idx := usedPerIP[n.SocksHost] % len(candidates)
-		usedPerIP[n.SocksHost]++
+		idx := usedPerIP[key] % len(candidates)
+		usedPerIP[key]++
 		chosen := candidates[idx]
-		matchedIPs[n.SocksHost] = true
+		matchedIPs[key] = true
 
 		// 原地更新出站端口、账号、密码，不改变入站协议与链接
 		n.SocksPort = chosen.Port
@@ -487,6 +543,7 @@ func UpdateSocks5OutboundsByIP(nodes []ServerNode, updates []Socks5Endpoint) ([]
 		n.SocksPass = chosen.Password
 		n.RawOutbound["server"] = chosen.Host
 		n.RawOutbound["server_port"] = chosen.Port
+		delete(n.RawOutbound, "network")
 		if chosen.Username != "" {
 			n.RawOutbound["username"] = chosen.Username
 		} else {
@@ -502,7 +559,7 @@ func UpdateSocks5OutboundsByIP(nodes []ServerNode, updates []Socks5Endpoint) ([]
 
 	var unmatched []Socks5Endpoint
 	for _, u := range updates {
-		if !matchedIPs[u.Host] {
+		if !matchedIPs[strings.ToLower(u.Host)] {
 			unmatched = append(unmatched, u)
 		}
 	}
@@ -529,7 +586,7 @@ func FilterDeleteNodes(nodes []ServerNode, expr string, primaryLocalIP string) (
 		}
 		// 检查是否为 IP 地址
 		if net.ParseIP(tok) != nil {
-			deleteIPs[tok] = true
+			deleteIPs[strings.ToLower(tok)] = true
 			continue
 		}
 		// 检查是否为范围 1-5
@@ -549,21 +606,35 @@ func FilterDeleteNodes(nodes []ServerNode, expr string, primaryLocalIP string) (
 			deleteIndices[idx] = true
 			continue
 		}
-		// 其他情况也放入 IP/名称匹配表
-		deleteIPs[tok] = true
+		// 其他情况也放入 IP/域名/Tag 匹配表
+		deleteIPs[strings.ToLower(tok)] = true
 	}
 
 	for i, n := range nodes {
 		seq := i + 1
-		nodeIP := n.NodeIP(primaryLocalIP)
-		entryIP := n.EntryHost(primaryLocalIP)
-		if deleteIndices[seq] || deleteIPs[nodeIP] || deleteIPs[entryIP] || deleteIPs[n.SocksHost] || deleteIPs[n.InboundTag] {
+		nodeIP := strings.ToLower(n.NodeIP(primaryLocalIP))
+		entryIP := strings.ToLower(n.EntryHost(primaryLocalIP))
+		socksHost := strings.ToLower(n.SocksHost)
+		inTag := strings.ToLower(n.InboundTag)
+		if deleteIndices[seq] || deleteIPs[nodeIP] || deleteIPs[entryIP] || (socksHost != "" && deleteIPs[socksHost]) || deleteIPs[inTag] {
 			deleted = append(deleted, n)
 		} else {
 			remaining = append(remaining, n)
 		}
 	}
 	return remaining, deleted
+}
+
+func isWildcardListen(host string) bool {
+	h := strings.TrimSpace(host)
+	return h == "" || h == "::" || h == "0.0.0.0" || h == "[::]"
+}
+
+func listenHostsOverlap(h1, h2 string) bool {
+	if isWildcardListen(h1) || isWildcardListen(h2) {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(h1), strings.TrimSpace(h2))
 }
 
 func isPortFreeOnHost(port int) bool {
@@ -629,11 +700,53 @@ func NextAvailableStartPort(nodes []ServerNode, count int, defaultStart int) int
 	return defaultStart
 }
 
-// ParseSocks5Lines 解析多行 SOCKS5 输入（支持一行一个、一行多个以空格/分号隔开、或者不同格式混杂）
+// AllocateFreePorts 从用户指定的起始端口起安全分配 count 个不冲突的可用端口（自动跳过已有节点冲突或被系统 SSH/其他进程占用的端口）
+func AllocateFreePorts(existing []ServerNode, preferredStart int, count int, listenHost string) (ports []int, skipped bool) {
+	if count <= 0 {
+		return nil, false
+	}
+	if preferredStart <= 0 || preferredStart > 65535 {
+		preferredStart = 20000
+	}
+
+	occupiedByExisting := func(p int) bool {
+		for _, n := range existing {
+			if n.ListenPort == p && listenHostsOverlap(n.ListenHost, listenHost) {
+				return true
+			}
+		}
+		return false
+	}
+
+	picked := map[int]bool{}
+	cur := preferredStart
+	for len(ports) < count && cur <= 65535 {
+		if !picked[cur] && !occupiedByExisting(cur) && isPortFreeOnHost(cur) {
+			ports = append(ports, cur)
+			picked[cur] = true
+		} else {
+			skipped = true
+		}
+		cur++
+	}
+	// 若高位耗尽则回绕从 10000 起补齐
+	if len(ports) < count {
+		for cur = 10000; len(ports) < count && cur < preferredStart; cur++ {
+			if !picked[cur] && !occupiedByExisting(cur) && isPortFreeOnHost(cur) {
+				ports = append(ports, cur)
+				picked[cur] = true
+				skipped = true
+			}
+		}
+	}
+	return ports, skipped
+}
+
+// ParseSocks5Lines 解析多行 SOCKS5 输入（支持一行一个、一行多个以空格/分号隔开、以及各类住宅代理 URL/账密前置/后置格式）
 func ParseSocks5Lines(lines []string) []Socks5Endpoint {
 	var result []Socks5Endpoint
 	for _, line := range lines {
-		line = strings.TrimSpace(line)
+		line = sanitizePasteText(line)
 		if line == "" {
 			continue
 		}
@@ -642,7 +755,7 @@ func ParseSocks5Lines(lines []string) []Socks5Endpoint {
 			return r == ' ' || r == ';'
 		})
 		for _, tok := range tokens {
-			tok = strings.TrimSpace(tok)
+			tok = strings.Trim(strings.TrimSpace(tok), `"'`)
 			if tok == "" {
 				continue
 			}
@@ -654,45 +767,194 @@ func ParseSocks5Lines(lines []string) []Socks5Endpoint {
 	return result
 }
 
+func sanitizePasteText(s string) string {
+	s = strings.TrimPrefix(s, "\ufeff")
+	replacer := strings.NewReplacer(
+		"\u200b", "",
+		"\u200c", "",
+		"\u200d", "",
+		"\ufeff", "",
+		"：", ":",
+	)
+	return strings.TrimSpace(replacer.Replace(s))
+}
+
+func isValidSocksHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	// 若全部由数字和点组成但未通过 net.ParseIP（例如 999.999.999.999），判定为非法 IPv4
+	allDigitsAndDots := true
+	for _, r := range host {
+		if (r < '0' || r > '9') && r != '.' {
+			allDigitsAndDots = false
+			break
+		}
+	}
+	if allDigitsAndDots {
+		return false
+	}
+	// 校验合法域名字符 (RFC 1123)
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			valid := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_'
+			if !valid {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func parseHostPortStrict(s string) (host string, port int, ok bool) {
+	h, pStr, err := net.SplitHostPort(strings.TrimSpace(s))
+	if err != nil {
+		return "", 0, false
+	}
+	p, err := strconv.Atoi(strings.TrimSpace(pStr))
+	if err != nil || p <= 0 || p > 65535 || !isValidSocksHost(h) {
+		return "", 0, false
+	}
+	return h, p, true
+}
+
+func safeURLUnescape(s string) string {
+	if strings.Contains(s, "%") {
+		if u, err := url.PathUnescape(s); err == nil {
+			return u
+		}
+	}
+	return s
+}
+
 func parseSingleSocks5(line string) (Socks5Endpoint, bool) {
+	rawLine := line
 	lower := strings.ToLower(line)
-	if strings.HasPrefix(lower, "socks5://") || strings.HasPrefix(lower, "socks://") {
-		u, err := url.Parse(line)
-		if err != nil || u.Hostname() == "" {
-			return Socks5Endpoint{}, false
+
+	// 1. URL 格式: socks5://... / socks://... / socks5h://...
+	for _, prefix := range []string{"socks5h://", "socks5://", "socks://"} {
+		if strings.HasPrefix(lower, prefix) {
+			rest := line[len(prefix):]
+			if slashIdx := strings.IndexAny(rest, "/?#"); slashIdx != -1 {
+				rest = rest[:slashIdx]
+			}
+			user, pass := "", ""
+			hostPortPart := rest
+			// 按最后一个 @ 切分，兼容密码中含有未转义特殊字符甚至 @ 的情况
+			if atIdx := strings.LastIndex(rest, "@"); atIdx != -1 {
+				userInfo := rest[:atIdx]
+				hostPortPart = rest[atIdx+1:]
+				if colonIdx := strings.IndexByte(userInfo, ':'); colonIdx != -1 {
+					user = safeURLUnescape(userInfo[:colonIdx])
+					pass = safeURLUnescape(userInfo[colonIdx+1:])
+				} else {
+					user = safeURLUnescape(userInfo)
+				}
+			}
+			host, port, ok := parseHostPortStrict(hostPortPart)
+			if !ok {
+				return Socks5Endpoint{}, false
+			}
+			return Socks5Endpoint{
+				Raw:      rawLine,
+				Host:     host,
+				Port:     port,
+				Username: user,
+				Password: pass,
+			}, true
 		}
-		port, _ := strconv.Atoi(u.Port())
-		if port <= 0 || port > 65535 {
-			return Socks5Endpoint{}, false
-		}
-		user := ""
-		pass := ""
-		if u.User != nil {
-			user = u.User.Username()
-			pass, _ = u.User.Password()
-		}
-		return Socks5Endpoint{
-			Raw:      line,
-			Host:     u.Hostname(),
-			Port:     port,
-			Username: user,
-			Password: pass,
-		}, true
 	}
 
-	parts := strings.FieldsFunc(line, func(r rune) bool {
-		return r == ':' || r == '|' || r == ',' || r == '\t'
-	})
+	// 2. 无协议头但带 @ 的住宅代理格式: user:pass@host:port 或 host:port@user:pass
+	if strings.Contains(line, "@") {
+		lastAt := strings.LastIndex(line, "@")
+		if host, port, ok := parseHostPortStrict(line[lastAt+1:]); ok {
+			userInfo := line[:lastAt]
+			user, pass := userInfo, ""
+			if c := strings.IndexByte(userInfo, ':'); c != -1 {
+				user = userInfo[:c]
+				pass = userInfo[c+1:]
+			}
+			return Socks5Endpoint{Raw: rawLine, Host: host, Port: port, Username: user, Password: pass}, true
+		}
+		firstAt := strings.IndexByte(line, '@')
+		if host, port, ok := parseHostPortStrict(line[:firstAt]); ok {
+			userInfo := line[firstAt+1:]
+			user, pass := userInfo, ""
+			if c := strings.IndexByte(userInfo, ':'); c != -1 {
+				user = userInfo[:c]
+				pass = userInfo[c+1:]
+			}
+			return Socks5Endpoint{Raw: rawLine, Host: host, Port: port, Username: user, Password: pass}, true
+		}
+	}
+
+	// 3. 竖线 / 逗号 / Tab 分隔格式: host|port|user|pass 或 host,port,user,pass
+	for _, sep := range []string{"|", "\t", ","} {
+		if strings.Contains(line, sep) {
+			parts := strings.SplitN(line, sep, 4)
+			if len(parts) < 2 {
+				return Socks5Endpoint{}, false
+			}
+			host := strings.TrimSpace(parts[0])
+			port, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+			if !isValidSocksHost(host) || err != nil || port <= 0 || port > 65535 {
+				return Socks5Endpoint{}, false
+			}
+			ep := Socks5Endpoint{Raw: rawLine, Host: host, Port: port}
+			if len(parts) >= 3 {
+				ep.Username = strings.TrimSpace(parts[2])
+			}
+			if len(parts) >= 4 {
+				ep.Password = strings.TrimSpace(parts[3])
+			}
+			return ep, true
+		}
+	}
+
+	// 4. 标准冒号分隔格式: [ipv6]:port[:user[:pass]] 或 host:port[:user[:pass]] (使用 SplitN 保留密码中可能含有的冒号)
+	if strings.HasPrefix(line, "[") {
+		if endBracket := strings.Index(line, "]:"); endBracket != -1 {
+			host := line[1:endBracket]
+			rest := line[endBracket+2:]
+			parts := strings.SplitN(rest, ":", 3)
+			port, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+			if !isValidSocksHost(host) || err != nil || port <= 0 || port > 65535 {
+				return Socks5Endpoint{}, false
+			}
+			ep := Socks5Endpoint{Raw: rawLine, Host: host, Port: port}
+			if len(parts) >= 2 {
+				ep.Username = strings.TrimSpace(parts[1])
+			}
+			if len(parts) >= 3 {
+				ep.Password = strings.TrimSpace(parts[2])
+			}
+			return ep, true
+		}
+	}
+
+	parts := strings.SplitN(line, ":", 4)
 	if len(parts) < 2 {
 		return Socks5Endpoint{}, false
 	}
 	host := strings.TrimSpace(parts[0])
 	port, err := strconv.Atoi(strings.TrimSpace(parts[1]))
-	if host == "" || err != nil || port <= 0 || port > 65535 {
+	if !isValidSocksHost(host) || err != nil || port <= 0 || port > 65535 {
 		return Socks5Endpoint{}, false
 	}
 	ep := Socks5Endpoint{
-		Raw:  line,
+		Raw:  rawLine,
 		Host: host,
 		Port: port,
 	}
@@ -705,21 +967,21 @@ func parseSingleSocks5(line string) (Socks5Endpoint, bool) {
 	return ep, true
 }
 
-// CheckSocks5List 并发 1.5 秒快速探活 SOCKS5 列表（验证 TCP 连接与 SOCKS5 认证握手）
+// CheckSocks5List 并发快速探活 SOCKS5 列表（验证 TCP 连接与完整 RFC 1929 SOCKS5 认证握手）
 func CheckSocks5List(items []Socks5Endpoint) (alive []Socks5Endpoint, dead []Socks5Endpoint) {
 	if len(items) == 0 {
 		return nil, nil
 	}
 	statuses := make([]bool, len(items))
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 20)
+	sem := make(chan struct{}, 32)
 	for i, ep := range items {
 		wg.Add(1)
 		go func(idx int, target Socks5Endpoint) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			statuses[idx] = probeSocks5(target, 1800*time.Millisecond)
+			statuses[idx] = probeSocks5(target, 2800*time.Millisecond)
 		}(i, ep)
 	}
 	wg.Wait()
@@ -752,13 +1014,16 @@ func probeSocks5(ep Socks5Endpoint, timeout time.Duration) bool {
 		}
 	}
 	resp := make([]byte, 2)
-	if _, err := conn.Read(resp); err != nil || resp[0] != 0x05 {
+	if _, err := io.ReadFull(conn, resp); err != nil || resp[0] != 0x05 {
 		return false
 	}
 	if resp[1] == 0x02 {
 		// 用户名密码子协商 (RFC 1929)
 		uBytes := []byte(ep.Username)
 		pBytes := []byte(ep.Password)
+		if len(uBytes) == 0 && len(pBytes) == 0 {
+			return false
+		}
 		if len(uBytes) > 255 || len(pBytes) > 255 {
 			return false
 		}
@@ -771,7 +1036,7 @@ func probeSocks5(ep Socks5Endpoint, timeout time.Duration) bool {
 			return false
 		}
 		authResp := make([]byte, 2)
-		if _, err := conn.Read(authResp); err != nil || authResp[1] != 0x00 {
+		if _, err := io.ReadFull(conn, authResp); err != nil || authResp[1] != 0x00 {
 			return false
 		}
 		return true
@@ -789,26 +1054,10 @@ func ExportAllNodesToFile(nodes []ServerNode, primaryIP string) (string, error) 
 	for _, n := range nodes {
 		lines = append(lines, n.DeliveryLine(primaryIP))
 	}
-	dir := "/home"
-	_ = os.MkdirAll(dir, 0755)
-	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
-		dir, _ = os.Getwd()
-	}
-	stamp := time.Now().Format("20060102_150405")
-	timeFileName := fmt.Sprintf("nodes_%s.txt", stamp)
-	timeFullPath := filepath.Join(dir, timeFileName)
-	content := strings.Join(lines, "\n") + "\n"
-
-	if err := os.WriteFile(timeFullPath, []byte(content), 0644); err != nil {
-		return "", err
-	}
-	// 移除可能存在的固定 nodes.txt
-	_ = os.Remove(filepath.Join(dir, "nodes.txt"))
-
-	return timeFullPath, nil
+	return SaveTimestampedResultFile("all", lines)
 }
 
-// SaveTimestampedResultFile 兼容保留，导出为单个带时间戳的文件
+// SaveTimestampedResultFile 导出为单个带时间戳的文件（原子写入）
 func SaveTimestampedResultFile(actionLabel string, lines []string) (string, error) {
 	if len(lines) == 0 {
 		return "", errors.New("没有可保存的节点结果")
@@ -822,8 +1071,17 @@ func SaveTimestampedResultFile(actionLabel string, lines []string) (string, erro
 	timeFileName := fmt.Sprintf("nodes_%s.txt", stamp)
 	timeFullPath := filepath.Join(dir, timeFileName)
 	content := strings.Join(lines, "\n") + "\n"
-	if err := os.WriteFile(timeFullPath, []byte(content), 0644); err != nil {
+
+	tmpPath := fmt.Sprintf("%s.tmp.%d", timeFullPath, os.Getpid())
+	if err := os.WriteFile(tmpPath, []byte(content), 0644); err != nil {
+		_ = os.Remove(tmpPath)
 		return "", err
+	}
+	if err := os.Rename(tmpPath, timeFullPath); err != nil {
+		_ = os.Remove(tmpPath)
+		if writeErr := os.WriteFile(timeFullPath, []byte(content), 0644); writeErr != nil {
+			return "", writeErr
+		}
 	}
 	_ = os.Remove(filepath.Join(dir, "nodes.txt"))
 	return timeFullPath, nil
@@ -879,6 +1137,7 @@ func randomLetters(size int) string {
 	return string(b)
 }
 
+// writeFormattedJSON 原子格式化写入 JSON 配置文件，防止进程中断或 SSH 掉线导致半截损坏文件
 func writeFormattedJSON(path string, value any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
@@ -888,13 +1147,38 @@ func writeFormattedJSON(path string, value any) error {
 		return err
 	}
 	data = append(data, '\n')
-	return os.WriteFile(path, data, 0644)
+
+	tmp := fmt.Sprintf("%s.tmp.%d", path, os.Getpid())
+	if err := os.WriteFile(tmp, data, 0644); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return os.WriteFile(path, data, 0644)
+	}
+	return nil
+}
+
+func cloneValue(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		return cloneMap(val)
+	case []any:
+		out := make([]any, len(val))
+		for i, elem := range val {
+			out[i] = cloneValue(elem)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func cloneMap(input map[string]any) map[string]any {
-	out := map[string]any{}
+	out := make(map[string]any, len(input))
 	for k, v := range input {
-		out[k] = v
+		out[k] = cloneValue(v)
 	}
 	return out
 }
