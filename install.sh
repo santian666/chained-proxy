@@ -80,7 +80,7 @@ download_file() {
     fi
 }
 
-# 先下载到临时文件并校验完整性，再通过 mv 原子替换（彻底解决程序正在运行时覆盖报 Text file busy 的问题，且带时间戳参数绕过 CDN 旧缓存）
+# 先下载到临时文件并校验完整性，再通过 mv 原子替换
 download_file "$TMP_BIN"
 if [ ! -s "$TMP_BIN" ]; then
     echo -e "${RED}错误：下载的文件为空，请检查服务器至 GitHub 的网络连接！${PLAIN}"
@@ -93,18 +93,27 @@ chmod +x "$TMP_ALIAS"
 mv -f "$TMP_BIN" "$INSTALL_PATH"
 mv -f "$TMP_ALIAS" "$ALIAS_PATH" 2>/dev/null || true
 
+# 若宿主机 /usr/bin/vps 或 /sbin/vps 等高优先级路径预装了云厂商自带的同名主机电源/重启脚本，自动备份并同步替换，防止敲 vps 误触发机器重启
+for legacy_vps in /usr/bin/vps /bin/vps /usr/sbin/vps /sbin/vps; do
+    if [ -f "$legacy_vps" ] && ! cmp -s "$INSTALL_PATH" "$legacy_vps" 2>/dev/null; then
+        mv -f "$legacy_vps" "${legacy_vps}.orig.bak" 2>/dev/null || true
+        cp -f "$INSTALL_PATH" "$legacy_vps" 2>/dev/null || true
+        chmod +x "$legacy_vps" 2>/dev/null || true
+    fi
+done
+hash -r 2>/dev/null || true
+
 echo -e "===================================================================="
 echo -e "${GREEN}Chained Proxy 安装成功！${PLAIN}"
 echo -e "以后无论在哪个目录，直接输入 ${YELLOW}vps${PLAIN} 或 ${YELLOW}chained-proxy${PLAIN} 回车即可打开管理菜单！"
 echo -e "===================================================================="
 echo ""
 
-# 自动运行管理程序
+# 自动运行管理程序（严禁在交互式登录 Shell 中使用 exec 替换父 Shell，否则用户按 0 退出菜单会直接把整个 SSH 会话踢断！）
 if [ -t 0 ]; then
-    exec "$INSTALL_PATH"
+    "$INSTALL_PATH"
 elif [ -e /dev/tty ]; then
-    # 通过管道 (curl ... | bash) 执行时，将标准输入重定向回终端 /dev/tty，防止输入流断开导致死循环与无法键入
-    exec "$INSTALL_PATH" </dev/tty
+    "$INSTALL_PATH" </dev/tty
 else
     echo -e "安装完成！请在终端输入 ${YELLOW}vps${PLAIN} 打开管理菜单。"
 fi

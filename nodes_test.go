@@ -217,6 +217,21 @@ func TestAllocateFreePortsAndFirewallRanges(t *testing.T) {
 	if !reflect.DeepEqual(gotRanges, wantRanges) {
 		t.Fatalf("mergeContiguousPortRanges mismatch: got %v, want %v", gotRanges, wantRanges)
 	}
+
+	// 验证流式可执行文件比对与复制（低内存安全机制）
+	tmpDir := t.TempDir()
+	srcBin := filepath.Join(tmpDir, "src.bin")
+	dstBin := filepath.Join(tmpDir, "dst.bin")
+	payload := []byte(strings.Repeat("chained-proxy-stream-copy-", 4096))
+	if err := os.WriteFile(srcBin, payload, 0755); err != nil {
+		t.Fatalf("write srcBin failed: %v", err)
+	}
+	if err := atomicCopyExecutableFromFile(srcBin, dstBin); err != nil {
+		t.Fatalf("atomicCopyExecutableFromFile failed: %v", err)
+	}
+	if !filesIdentical(srcBin, dstBin) {
+		t.Fatalf("expected srcBin and dstBin to be identical after stream copy")
+	}
 }
 
 func TestAllJSONFormatAndValidation(t *testing.T) {
